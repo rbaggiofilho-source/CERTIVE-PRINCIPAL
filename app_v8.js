@@ -569,9 +569,23 @@ function showToast(message, type = 'info') {
 // TOPO do array. A data é a de publicação.
 // ==========================================================
 
-const APP_VERSION = '9.8.3';
+const APP_VERSION = '9.8.4';
 
 const ATUALIZACOES = [
+    {
+        versao: '9.8.4',
+        data: '2026-12-21',
+        titulo: 'Conferência com o DETRAN agora pega retorno sem OS',
+        resumo: 'A conferência do relatório do DETRAN no fechamento do caixa ignorava os retornos (reapresentações gratuitas), então um veículo que voltou, foi vistoriado e liberado sem OS cadastrada passava despercebido. Agora cada retorno do relatório precisa ter a sua OS de retorno, senão aparece como divergência e vira pendência do fechamento.',
+        mudancas: [
+            {
+                area: 'Caixa Diário / Fechamento',
+                titulo: 'Retorno sem OS é apontado na conferência',
+                oQueMudou: 'Ao anexar o relatório do DETRAN, cada vistoria "Retorno" do relatório é comparada, por placa, com as OS de retorno do período. Quando falta a OS, o sistema avisa antes de fechar e grava a pendência "Retorno sem OS" (sem taxa), que continua aparecendo nos próximos fechamentos até ser corrigida. Retorno cadastrado com a placa errada por 1 caractere aparece como "placa digitada errada".',
+                comoUsar: 'Para cadastrar o retorno, abra a OS reprovada original e use "Reapresentar sem Custo". Depois disso a pendência é baixada sozinha no próximo fechamento.'
+            }
+        ]
+    },
     {
         versao: '9.8.3',
         data: '2026-11-04',
@@ -4669,14 +4683,26 @@ function auditarRelatorioDetran(laudos, periodo, unidadeId) {
     const iniISO = periodo ? dataBrParaISO(periodo.de) : null;
     const fimISO = periodo ? dataBrParaISO(periodo.ate) : null;
 
-    const osPeriodo = (db.ordens_servico || []).filter(o => {
-        if (o.unidadeId !== unidadeId) return false;
-        if (!servicoGeraLaudoDetran(o.servicoId)) return false;
-        if (o.status === 'cancelada' || osEhRetornoDetran(o)) return false;
+    const noPeriodo = o => {
         if (!iniISO || !fimISO) return true; // sem período legível, compara tudo
         if (!o.criadoEm) return false;
         const iso = diaSP(o.criadoEm);
         return iso >= iniISO && iso <= fimISO;
+    };
+    const osPeriodo = (db.ordens_servico || []).filter(o => {
+        if (o.unidadeId !== unidadeId) return false;
+        if (!servicoGeraLaudoDetran(o.servicoId)) return false;
+        if (o.status === 'cancelada' || osEhRetornoDetran(o)) return false;
+        return noPeriodo(o);
+    });
+    // OS de retorno (reapresentação) do período: ficam fora da conferência
+    // principal porque o DETRAN não cobra o retorno, mas cada retorno do
+    // relatório precisa ter a sua OS — ver a conferência de retornos abaixo.
+    const osRetornoPeriodo = (db.ordens_servico || []).filter(o => {
+        if (o.unidadeId !== unidadeId) return false;
+        if (!servicoGeraLaudoDetran(o.servicoId)) return false;
+        if (o.status === 'cancelada' || !osEhRetornoDetran(o)) return false;
+        return noPeriodo(o);
     });
 
     // Compara pela forma canônica: o mesmo carro pode estar gravado no padrão
@@ -4722,6 +4748,43 @@ function auditarRelatorioDetran(laudos, periodo, unidadeId) {
     });
     const osTypo = new Set(typos.map(t => t.os));
 
+    // Conferência de RETORNOS. O retorno é gratuito e por isso não entra na
+    // conferência acima, mas quem fez a vistoria de retorno e não cadastrou a
+    // OS deixa o carro fora do sistema (21/12/2026: OHQ1G78 voltou, foi
+    // aprovado e liberado sem OS, e a auditoria não apontou nada). Mesma regra
+    // por quantidade, por placa, só que entre os retornos dos dois lados.
+    const retornosDetran = laudos.filter(l => l.retorno);
+    const retornoPorPlacaDetran = new Map();
+    retornosDetran.forEach(l => {
+        const k = norm(l.placa);
+        if (!retornoPorPlacaDetran.has(k)) retornoPorPlacaDetran.set(k, []);
+        retornoPorPlacaDetran.get(k).push(l);
+    });
+    const retornoPorPlacaOS = new Map();
+    osRetornoPeriodo.forEach(o => {
+        const k = norm(o.placa);
+        if (!retornoPorPlacaOS.has(k)) retornoPorPlacaOS.set(k, []);
+        retornoPorPlacaOS.get(k).push(o);
+    });
+    const retornosSemOSBrutos = [];
+    const osRetornoSobra = [];
+    retornoPorPlacaDetran.forEach((lista, placa) => {
+        const sobra = lista.length - (retornoPorPlacaOS.get(placa) || []).length;
+        if (sobra > 0) retornosSemOSBrutos.push(...lista.slice(-sobra));
+    });
+    retornoPorPlacaOS.forEach((lista, placa) => {
+        const sobra = lista.length - (retornoPorPlacaDetran.get(placa) || []).length;
+        if (sobra > 0) osRetornoSobra.push(...lista.slice(-sobra));
+    });
+    // Retorno cadastrado com a placa errada por 1 caractere é digitação, não falta.
+    const retornosSemOS = [];
+    retornosSemOSBrutos.forEach(l => {
+        const cand = osRetornoSobra.find(o =>
+            !typos.some(t => t.os === o) && difereEmUmCaractere(norm(o.placa), norm(l.placa)));
+        if (cand) typos.push({ os: cand, laudo: l });
+        else retornosSemOS.push(l);
+    });
+
     // Conferência de VALOR: para o laudo que casa com uma OS do MESMO dia,
     // compara o valor cobrado. Combos ficam de fora (ver servicoEhCombo). O
     // mesmo dia evita cruzar o mesmo carro vistoriado em datas diferentes.
@@ -4757,6 +4820,7 @@ function auditarRelatorioDetran(laudos, periodo, unidadeId) {
         osRegistradas: osPeriodo.length,
         taxaPrevista: cobrados.length * 27.00,
         faltamNoSistema: semOS.filter(l => !laudosUsados.has(l)),
+        retornosSemOS,
         naoEnviadasAoDetran: semLaudo.filter(o => !osTypo.has(o)),
         placasErradas: typos,
         valoresDivergentes
@@ -4787,6 +4851,18 @@ function pendenciasDaAuditoria(auditoria, osAbertas) {
             placa: l.placa,
             descricao: `Laudo cobrado pelo DETRAN em ${l.data} ${l.hora} (${l.status}) sem OS no sistema`,
             valorTaxa: 27.00,
+            osId: null,
+            osNumero: null
+        });
+    });
+
+    (auditoria.retornosSemOS || []).forEach(l => {
+        itens.push({
+            tipo: 'retorno_sem_os',
+            chave: chavePendencia('retorno_sem_os', `${l.placa}${l.data}${l.hora}`),
+            placa: l.placa,
+            descricao: `Retorno de ${l.placa} em ${l.data} ${l.hora} (${l.status}) consta no DETRAN, mas não há OS de retorno no sistema — cadastre em "Reapresentar sem Custo" na OS original`,
+            valorTaxa: 0,
             osId: null,
             osNumero: null
         });
@@ -4923,6 +4999,7 @@ async function registrarPendencias(unidadeId, itens, quem, dataFechamento) {
 
 const ROTULO_PENDENCIA = {
     laudo_sem_os: 'Taxa paga sem OS',
+    retorno_sem_os: 'Retorno sem OS',
     os_sem_laudo: 'OS sem laudo',
     placa_errada: 'Placa errada',
     valor_divergente: 'Valor diferente do DETRAN',
@@ -4931,6 +5008,7 @@ const ROTULO_PENDENCIA = {
 
 const COR_PENDENCIA = {
     laudo_sem_os: 'var(--danger)',
+    retorno_sem_os: 'var(--danger)',
     os_sem_laudo: 'var(--danger)',
     placa_errada: 'var(--warning, #B07206)',
     valor_divergente: 'var(--warning, #B07206)',
@@ -5028,6 +5106,11 @@ function textoAuditoriaDetran(a) {
     if (a.faltamNoSistema.length) {
         p.push('', `COBRADO PELO DETRAN, SEM OS NO SISTEMA (${a.faltamNoSistema.length}) — ${formatCurrency(a.faltamNoSistema.length * 27)} de taxa:`);
         a.faltamNoSistema.forEach(l => p.push(`  ${l.placa} — ${l.data} ${l.hora} — ${l.status}`));
+    }
+    if ((a.retornosSemOS || []).length) {
+        p.push('', `RETORNO FEITO, SEM OS DE RETORNO NO SISTEMA (${a.retornosSemOS.length}) — sem taxa, mas o veículo não está cadastrado:`);
+        a.retornosSemOS.forEach(l => p.push(`  ${l.placa} — ${l.data} ${l.hora} — ${l.status}`));
+        p.push('  Cadastre abrindo a OS original e usando "Reapresentar sem Custo".');
     }
     if (a.naoEnviadasAoDetran.length) {
         p.push('', `OS NO SISTEMA SEM LAUDO CORRESPONDENTE (${a.naoEnviadasAoDetran.length}):`);
@@ -5149,6 +5232,7 @@ async function submitFecharCaixa(event) {
         } else {
             const auditoria = auditarRelatorioDetran(laudos, periodo, activeCaixa.unidadeId);
             const problemas = auditoria.faltamNoSistema.length
+                            + (auditoria.retornosSemOS || []).length
                             + auditoria.naoEnviadasAoDetran.length
                             + auditoria.placasErradas.length
                             + (auditoria.valoresDivergentes || []).length;
@@ -5165,6 +5249,7 @@ async function submitFecharCaixa(event) {
                 logAudit("Fechamento com divergência DETRAN",
                     `Fechou com ${problemas} divergência(s). ` +
                     `Faltam no sistema: ${auditoria.faltamNoSistema.length}. ` +
+                    `Retornos sem OS: ${(auditoria.retornosSemOS || []).length}. ` +
                     `Não saíram no DETRAN: ${auditoria.naoEnviadasAoDetran.length}. ` +
                     `Placas erradas: ${auditoria.placasErradas.length}. ` +
                     `Valores diferentes: ${(auditoria.valoresDivergentes || []).length}.`);
